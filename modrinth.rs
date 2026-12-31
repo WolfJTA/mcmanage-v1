@@ -114,9 +114,31 @@ pub fn https_request(
     tls.write_all(request.as_bytes())?;
 
     let mut raw = Vec::new();
-    tls.read_to_end(&mut raw)?;
+    if let Err(e) = tls.read_to_end(&mut raw) {
+        // Some servers close without TLS's close_notify (see drive.rs's
+        // read_http_response). That's fine once the whole reply is here.
+        if e.kind() != io::ErrorKind::UnexpectedEof || !is_complete(&raw) {
+            return Err(e);
+        }
+    }
 
     parse_http_response(&raw)
+}
+
+/// Do the headers confirm that nothing of this response is missing?
+fn is_complete(raw: &[u8]) -> bool {
+    let Some(split_at) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let (headers, body) = (String::from_utf8_lossy(&raw[..split_at]), &raw[split_at + 4..]);
+    headers.lines().filter_map(|line| line.split_once(':')).any(|(name, value)| {
+        let value = value.trim();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "content-length" => value.parse().is_ok_and(|length: usize| body.len() >= length),
+            "transfer-encoding" => value.eq_ignore_ascii_case("chunked") && dechunk(body).is_ok(),
+            _ => false,
+        }
+    })
 }
 
 /// Splits a raw HTTP/1.1 response into status + headers + body, handles
@@ -672,4 +694,18 @@ pub fn download_url(url: &str, max_bytes: u64) -> io::Result<Vec<u8>> {
 pub fn get_json(host: &str, path_and_query: &str, extra_headers: &[(&str, &str)]) -> io::Result<Json> {
     let body = https_request(host, path_and_query, extra_headers)?;
     parse_json(&String::from_utf8_lossy(&body)).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_complete;
+
+    #[test]
+    fn spots_cut_off_responses() {
+        assert!(is_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc"));
+        assert!(!is_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab"));
+        assert!(is_complete(b"HTTP/1.1 302 Found\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n"));
+        assert!(!is_complete(b"HTTP/1.1 302 Found\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n"));
+        assert!(!is_complete(b"HTTP/1.1 200 OK\r\n\r\nabc"));
+    }
 }

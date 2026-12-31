@@ -22,8 +22,8 @@ pub const OLD: &str = "mc-daemon-old-plugins";
 /// up to date without being asked for.
 const HELPER: &str = "WolfJTA/mcdaemonjar";
 const HELPER_JAR: &str = "mc-daemon-restart";
-/// The `api-version` in its plugin.yml: older servers refuse to load it.
-const HELPER_SINCE: &[u32] = &[1, 21, 11];
+/// The first Paper version with the command API it uses.
+const HELPER_SINCE: &[u32] = &[1, 20, 6];
 /// The longest a launch waits for GitHub.
 const HELPER_WAIT: Duration = Duration::from_secs(15);
 /// The dashboard and the idle thread both write the registry.
@@ -344,6 +344,10 @@ fn runs_helper(working_dir: &Path, server: Option<&Server>) -> bool {
 /// stopped. The server still launches if this fails.
 pub fn ensure_helper(working_dir: &Path, server: Option<&Server>) {
     if !runs_helper(working_dir, server) {
+        let about = server.map_or("unknown server type".to_string(), |s| {
+            format!("{} {}", s.software, s.mc_version)
+        });
+        println!("[mc-daemon] {HELPER_JAR} plugin skipped: needs Paper 1.20.6+ or a fork, not Folia ({about}).");
         return;
     }
     if let Err(e) = install_helper(working_dir, HELPER_WAIT) {
@@ -615,8 +619,8 @@ mod tests {
             let server = Server { software: software.into(), mc_version: version.into() };
             runs_helper(dir, Some(&server))
         };
-        assert!(runs("paper", "1.21.11") && runs("purpur", "26.1"));
-        assert!(!runs("paper", "1.21.4") && !runs("paper", "1.21") && !runs("spigot", "1.21.11"));
+        assert!(runs("paper", "1.20.6") && runs("leaf", "1.21") && runs("purpur", "26.1"));
+        assert!(!runs("paper", "1.20.4") && !runs("folia", "1.21.11") && !runs("spigot", "1.21.11"));
         assert!(!runs_helper(dir, None));
     }
 

@@ -860,6 +860,9 @@ fn detect(jar: &Path, working_dir: &Path) -> Option<Server> {
         };
         // Only Paper and its forks ship patches, whatever their name.
         if patched || BUKKIT_FAMILY.contains(&software.as_str()) {
+            // Newer patches are all named "server-...", even Folia's.
+            let folia = entries.iter().any(|e| e.contains("/folia-api"));
+            let software = if folia { "folia".to_string() } else { software };
             return Some(Server { software, mc_version: version });
         }
         return None; // bundled, but e.g. vanilla's server-1.21.4.jar
