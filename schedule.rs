@@ -1,4 +1,6 @@
 use crate::webhook::{self, WebhookConfig};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -83,13 +85,14 @@ fn local_hour_minute_now() -> Option<(u32, u32)> {
 /// stdin (see `spawn_stdin_forwarder` / `run_server_until_stopped` in
 /// main.rs) — sending a line through it is indistinguishable from someone
 /// typing that line into the console themselves, which is exactly how we
-/// want `say` and `/restart` (well, `restart`, no leading slash needed on
-/// the server console) to be delivered.
+/// want `say` and `stop` (no leading slash needed on the server console)
+/// to be delivered. `working_dir` is where the restart sentinel goes.
 ///
 /// `server_running` lets the scheduler check whether there's actually a
 /// server to restart before doing anything (see module docs above).
 pub fn spawn(
     schedule: ScheduleConfig,
+    working_dir: PathBuf,
     stdin_tx: Sender<String>,
     server_running: Arc<AtomicBool>,
     webhook: Option<WebhookConfig>,
@@ -141,17 +144,20 @@ pub fn spawn(
                 },
             );
 
-            run_countdown_and_restart(&schedule, &stdin_tx, &webhook);
+            run_countdown_and_restart(&schedule, &working_dir, &stdin_tx, &server_running, &webhook);
         }
     });
 }
 
 /// Broadcasts warnings at each mark in WARNING_MARKS that's <=
-/// schedule.warning_secs, sleeping in between, then sends the restart
-/// command itself.
+/// schedule.warning_secs, sleeping in between, then restarts the
+/// server: creates the restart sentinel and sends `stop`, so the daemon
+/// relaunches it whatever the server's own `restart` command would do.
 fn run_countdown_and_restart(
     schedule: &ScheduleConfig,
+    working_dir: &Path,
     stdin_tx: &Sender<String>,
+    server_running: &AtomicBool,
     webhook: &Option<WebhookConfig>,
 ) {
     let mut marks: Vec<u64> = WARNING_MARKS
@@ -188,11 +194,25 @@ fn run_countdown_and_restart(
         thread::sleep(Duration::from_secs(last));
     }
 
+    // Stopped in the meantime: don't bring it back, and don't leave a
+    // sentinel behind that would undo the next normal stop.
+    if !server_running.load(Ordering::SeqCst) {
+        println!("[mc-daemon] server stopped during the countdown — skipping the scheduled restart.");
+        return;
+    }
+    // The restart sentinel makes the daemon relaunch after `stop`. Without
+    // it the server would stay off, so leave it running if this fails.
+    if let Err(e) = fs::write(working_dir.join(crate::SENTINEL_NAME), "") {
+        eprintln!("[mc-daemon] couldn't request the scheduled restart: {e}");
+        broadcast(stdin_tx, "Restart cancelled.");
+        return;
+    }
+
     broadcast(stdin_tx, "Restarting now!");
     // No leading slash: this is typed straight into the server's own
     // console stdin, same as everything else this channel carries — the
     // server console doesn't use a slash prefix for its own commands.
-    let _ = stdin_tx.send("restart".to_string());
+    let _ = stdin_tx.send("stop".to_string());
 }
 
 fn broadcast(stdin_tx: &Sender<String>, message: &str) {
