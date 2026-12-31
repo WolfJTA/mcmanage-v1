@@ -18,6 +18,14 @@ const BUILT_IN: &[&str] = &["viaversion", "viabackwards", "chunky"];
 const REGISTRY: &str = ".mc-daemon-plugins";
 const STAGED: &str = "mc-daemon-updates";
 pub const OLD: &str = "mc-daemon-old-plugins";
+/// The daemon's own plugin, which makes /restart work. Installed and kept
+/// up to date without being asked for.
+const HELPER: &str = "WolfJTA/mcdaemonjar";
+const HELPER_JAR: &str = "mc-daemon-restart";
+/// The `api-version` in its plugin.yml: older servers refuse to load it.
+const HELPER_SINCE: &[u32] = &[1, 21, 11];
+/// The longest a launch waits for GitHub.
+const HELPER_WAIT: Duration = Duration::from_secs(15);
 /// The dashboard and the idle thread both write the registry.
 static LOCK: Mutex<()> = Mutex::new(());
 /// Keeps checks and installs from running over each other.
@@ -301,30 +309,140 @@ pub fn check(working_dir: &Path, server: &Server) {
     }
 }
 
-/// GitHub doesn't say which servers a jar suits, so the latest is taken.
-fn stage_github(working_dir: &Path, project: &str, current: &str) -> io::Result<()> {
+/// The latest release's jar, if it should replace `current`. GitHub doesn't
+/// say which servers a jar suits, so that isn't checked.
+fn github_update(project: &str, current: &str) -> io::Result<Option<modrinth::VersionInfo>> {
     let (best, released) = github_newest(project)?;
     if best.file_name == current {
         println!("[mc-daemon] {current}: newest on GitHub already.");
-        return Ok(());
+        return Ok(None);
     }
     // As with Modrinth: only move forward, from a file that was released.
     let Some(have) = release_date(&github_get(project, "?per_page=100")?, current) else {
         println!("[mc-daemon] {current}: not in any release of {project}, leaving it.");
-        return Ok(());
+        return Ok(None);
     };
     if released <= have {
         println!("[mc-daemon] {current}: no newer release on GitHub.");
-        return Ok(());
+        return Ok(None);
     }
-    let name = fetch(working_dir, project, &best)?;
-    println!("[mc-daemon] update ready: {name} (applies at the next restart)");
+    Ok(Some(best))
+}
+
+/// Can this server load the helper plugin? It needs Paper or a fork of it.
+fn runs_helper(working_dir: &Path, server: Option<&Server>) -> bool {
+    let Some(server) = server else {
+        // Started by a script, say. Only a server with plugins has this.
+        return working_dir.join("plugins").is_dir();
+    };
+    let version: Vec<u32> = server.mc_version.split('.').map_while(|n| n.parse().ok()).collect();
+    !matches!(server.software.as_str(), "spigot" | "bukkit" | "craftbukkit" | "folia")
+        && version.as_slice() >= HELPER_SINCE
+}
+
+/// Installs or updates the helper plugin. Call only while the server is
+/// stopped. The server still launches if this fails.
+pub fn ensure_helper(working_dir: &Path, server: Option<&Server>) {
+    if !runs_helper(working_dir, server) {
+        return;
+    }
+    if let Err(e) = install_helper(working_dir, HELPER_WAIT) {
+        eprintln!("[mc-daemon] couldn't check the {HELPER_JAR} plugin, launching anyway: {e}");
+    }
+}
+
+fn install_helper(working_dir: &Path, wait: Duration) -> io::Result<()> {
+    let plugins = working_dir.join("plugins");
+    let Some(current) = helper_jar(working_dir)? else {
+        return Ok(());
+    };
+
+    // Only the download runs on the thread, so one that takes too long is
+    // dropped instead of changing files under a running server.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let have = current.clone();
+    thread::spawn(move || {
+        let found = (|| {
+            let best = match &have {
+                Some(file) => github_update(HELPER, file)?,
+                None => Some(github_latest(HELPER)?),
+            };
+            let Some(best) = best else { return Ok(None) };
+            let bytes = modrinth::download_url(&best.file_url, modrinth::MAX_DOWNLOAD_BYTES)?;
+            Ok(Some((best.file_name, bytes)))
+        })();
+        let _ = tx.send(found);
+    });
+    let found: io::Result<Option<(String, Vec<u8>)>> = rx
+        .recv_timeout(wait)
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "GitHub took too long to answer"))?;
+    let Some((name, bytes)) = found? else {
+        return Ok(());
+    };
+    let name = Path::new(&name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad file name"))?;
+
+    fs::create_dir_all(&plugins)?;
+    let temp = plugins.join("mc-daemon-download.tmp");
+    fs::write(&temp, bytes)?;
+    if let Some(current) = &current {
+        let old = working_dir.join(OLD);
+        fs::create_dir_all(&old)?;
+        fs::rename(plugins.join(current), old.join(current))?;
+    }
+    fs::rename(&temp, plugins.join(name))?;
+    record(working_dir, HELPER, name, false)?;
+    discard_staged(working_dir, HELPER);
+    match current {
+        Some(current) => println!("[mc-daemon] updated {current} to {name}"),
+        None => println!("[mc-daemon] installed {name}, which makes /restart work"),
+    }
     Ok(())
+}
+
+/// The helper's jar in plugins/, or `Some(None)` if it isn't installed.
+/// `None` means to leave it be, as when it was disabled in the panel.
+fn helper_jar(working_dir: &Path) -> io::Result<Option<Option<String>>> {
+    let plugins = working_dir.join("plugins");
+    let recorded = registry(working_dir).into_iter().find(|e| e.project == HELPER).map(|e| e.file);
+    let mut found: Vec<String> = fs::read_dir(&plugins)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| {
+            let jar = name.strip_suffix(".disabled").unwrap_or(name);
+            let lower = jar.to_ascii_lowercase();
+            recorded.as_deref() == Some(jar)
+                || (lower.starts_with(HELPER_JAR) && lower.ends_with(".jar"))
+        })
+        .collect();
+    if found.len() > 1 {
+        println!("[mc-daemon] more than one {HELPER_JAR} jar in plugins/, leaving them.");
+        return Ok(None);
+    }
+    let Some(file) = found.pop() else {
+        return Ok(Some(None));
+    };
+    if file.ends_with(".disabled") {
+        return Ok(None);
+    }
+    // Put there by hand: track it, so the panel shows where it's from.
+    if recorded.as_deref() != Some(file.as_str()) {
+        record(working_dir, HELPER, &file, false)?;
+    }
+    Ok(Some(Some(file)))
 }
 
 fn stage(working_dir: &Path, server: &Server, project: &str, current: &str) -> io::Result<()> {
     if is_github(project) {
-        return stage_github(working_dir, project, current);
+        if let Some(best) = github_update(project, current)? {
+            let name = fetch(working_dir, project, &best)?;
+            println!("[mc-daemon] update ready: {name} (applies at the next restart)");
+        }
+        return Ok(());
     }
     if !valid_project(project) {
         return Ok(());
@@ -488,6 +606,18 @@ mod tests {
         assert_eq!(folder("a/b").as_deref(), Some("a+b"));
         assert_eq!(folder("chunky").as_deref(), Some("chunky"));
         assert_eq!(folder("../x"), None);
+    }
+
+    #[test]
+    fn helper_needs_a_recent_paper() {
+        let dir = Path::new("/nonexistent");
+        let runs = |software: &str, version: &str| {
+            let server = Server { software: software.into(), mc_version: version.into() };
+            runs_helper(dir, Some(&server))
+        };
+        assert!(runs("paper", "1.21.11") && runs("purpur", "26.1"));
+        assert!(!runs("paper", "1.21.4") && !runs("paper", "1.21") && !runs("spigot", "1.21.11"));
+        assert!(!runs_helper(dir, None));
     }
 
     #[test]

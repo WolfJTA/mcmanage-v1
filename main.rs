@@ -749,6 +749,10 @@ fn launch_once(config: &Config) -> io::Result<Child> {
 
     ensure_eula(&config.working_dir);
     updates::apply(&config.working_dir);
+    updates::ensure_helper(
+        &config.working_dir,
+        setup::server_info(&config.working_dir, &config.args).as_ref(),
+    );
 
     Command::new(&config.program)
         .args(&config.args)
@@ -762,7 +766,7 @@ fn launch_once(config: &Config) -> io::Result<Child> {
 /// Runs the real server to completion — launches it, forwards whatever
 /// arrives on `rx` into its stdin (this now includes BOTH lines you type
 /// into the daemon's console AND synthetic commands from the scheduler,
-/// e.g. `say ...` warnings and `restart`), and rides out as many
+/// e.g. `say ...` warnings and `stop`), and rides out as many
 /// /restart cycles as the sentinel file triggers — then returns once the
 /// server has genuinely stopped (no restart requested).
 ///
@@ -1123,7 +1127,7 @@ fn main() {
 
     // Single stdin-forwarding channel for the ENTIRE daemon lifetime.
     // Carries both lines you type into this console and synthetic
-    // commands from the scheduler thread (say/restart), regardless of
+    // commands from the scheduler thread (say/stop), regardless of
     // how many sleep/wake/restart cycles happen — this is what lets the
     // scheduler hold a stable Sender across all of them.
     let (tx, rx) = mpsc::channel::<String>();
@@ -1206,6 +1210,7 @@ fn main() {
         };
         schedule::spawn(
             owned_schedule,
+            config.working_dir.clone(),
             tx.clone(),
             server_running.clone(),
             config.webhook.clone(),
