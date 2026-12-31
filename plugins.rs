@@ -1,5 +1,5 @@
 //! The panel's Plugins tab: what is installed, linking jars to Modrinth
-//! projects, and installing from Modrinth.
+//! projects or GitHub repositories, and installing from Modrinth.
 
 use crate::settings::quote;
 use crate::{modrinth, setup, updates};
@@ -94,7 +94,11 @@ fn guess(file: &str) -> String {
 
 fn list(working_dir: &Path) -> String {
     let known = updates::known(working_dir);
-    let ids: Vec<String> = known.iter().map(|e| e.project.clone()).collect();
+    let ids: Vec<String> = known
+        .iter()
+        .filter(|e| !updates::is_github(&e.project))
+        .map(|e| e.project.clone())
+        .collect();
     // Names are a nicety: without them the IDs are shown.
     let projects = if ids.is_empty() {
         Vec::new()
@@ -247,16 +251,26 @@ fn install(working_dir: &Path, project: &str, version_id: &str) -> io::Result<St
 
 fn link(working_dir: &Path, file: &str, project: &str) -> io::Result<String> {
     existing(working_dir, file)?;
+    let base = file.strip_suffix(DISABLED).unwrap_or(file);
+    if let Some(repo) = updates::github_repo(project) {
+        let newest = updates::github_latest(&repo)?;
+        let released = newest.file_name == base || updates::github_lists(&repo, base)?;
+        updates::record(working_dir, &repo, base, true)?;
+        return Ok(message(if released {
+            "linked to GitHub"
+        } else {
+            "linked, but no release on GitHub has this exact file, so it won't update on its own. Use Get latest."
+        }));
+    }
     // Accept a pasted page address as well as a slug or ID.
     let project = project.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     if !updates::valid_project(project) {
-        return Err(fail("enter a Modrinth project name or address"));
+        return Err(fail("enter a Modrinth project name or address, or a GitHub repository address"));
     }
     let versions = modrinth::get_versions(project)?;
     if versions.is_empty() {
         return Err(fail("that project has no versions"));
     }
-    let base = file.strip_suffix(DISABLED).unwrap_or(file);
     updates::record(working_dir, project, base, true)?;
     Ok(message(if versions.iter().any(|v| v.file_name == base) {
         "linked"
@@ -281,13 +295,17 @@ fn latest(working_dir: &Path, file: &str) -> io::Result<String> {
         .into_iter()
         .find(|e| e.file == file)
         .ok_or_else(|| fail("enable and link it first"))?;
-    let server = server().ok_or_else(|| fail("server version unknown"))?;
-    let found = setup::versions(&entry.project, &server.software, &server.mc_version)?;
-    let best = setup::preferred(&found).ok_or_else(|| fail("no build for this server"))?;
+    let best = if updates::is_github(&entry.project) {
+        updates::github_latest(&entry.project)?
+    } else {
+        let server = server().ok_or_else(|| fail("server version unknown"))?;
+        let found = setup::versions(&entry.project, &server.software, &server.mc_version)?;
+        setup::preferred(&found).cloned().ok_or_else(|| fail("no build for this server"))?
+    };
     if best.file_name == file {
         return Ok(message("already the latest for this server"));
     }
-    let name = updates::download(working_dir, &entry.project, best)?;
+    let name = updates::download(working_dir, &entry.project, &best)?;
     Ok(message(&format!("{name} will install at the next restart")))
 }
 

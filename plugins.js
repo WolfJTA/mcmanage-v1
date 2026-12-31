@@ -107,8 +107,10 @@ function installedRow(p) {
     el('div', { className: 'sub', textContent: facts.join(' · ') }));
   const row = el('div', { className: 'row' }, info);
 
-  if (p.slug) row.append(el('a', { className: 'sub', textContent: 'Modrinth', target: '_blank', rel: 'noopener',
-    href: 'https://modrinth.com/plugin/' + encodeURIComponent(p.slug) }));
+  // Modrinth names have no slash; a GitHub repository is owner/repo.
+  const github = p.slug.includes('/');
+  if (p.slug) row.append(el('a', { className: 'sub', textContent: github ? 'GitHub' : 'Modrinth', target: '_blank', rel: 'noopener',
+    href: github ? 'https://github.com/' + p.slug + '/releases' : 'https://modrinth.com/plugin/' + encodeURIComponent(p.slug) }));
   if (p.status === 'untracked') row.append(button('Link', () => openLink(row, p)));
   if (p.status === 'linked') row.append(button('Unlink', e => run(e.target, () => post('unlink', p.file))));
   if (p.status !== 'untracked' && p.enabled)
@@ -121,14 +123,18 @@ function installedRow(p) {
   return row;
 }
 
-// Choose which Modrinth project an untracked jar is.
+// Choose which Modrinth project or GitHub repository an untracked jar is from.
 function openLink(row, p) {
   if (row.querySelector('.picker')) { row.querySelector('.picker').remove(); return; }
   const input = el('input', { type: 'text', value: p.guess, className: 'grow',
-    placeholder: 'Search, or paste a Modrinth address' });
+    placeholder: 'Search, or paste a Modrinth or GitHub address' });
   const results = el('div');
   const link = (btn, project) => run(btn, () => post('link', p.file, project));
   const find = async () => {
+    if (/github\.com\//i.test(input.value)) {
+      results.textContent = 'Press "Link what I typed" to use this GitHub repository.';
+      return;
+    }
     results.textContent = 'searching…';
     try {
       const data = await get('search?all=1&q=' + encodeURIComponent(input.value));

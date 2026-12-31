@@ -1,7 +1,8 @@
-//! Updates tracked plugins. New jars are downloaded while the server is
+//! Updates tracked plugins from Modrinth or GitHub releases. New jars are downloaded while the server is
 //! empty and swapped in before the next launch.
 
-use crate::{modrinth, setup};
+use crate::modrinth::{self, Json};
+use crate::setup;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -78,7 +79,7 @@ fn edit_registry(working_dir: &Path, edit: impl FnOnce(&mut Vec<Entry>)) -> io::
     fs::write(working_dir.join(REGISTRY), text)
 }
 
-/// `project` is a Modrinth ID or slug, `file` the jar's name in plugins/.
+/// `project` is a Modrinth ID or slug, or a GitHub `owner/repo`; `file` the jar's name in plugins/.
 pub fn record(working_dir: &Path, project: &str, file: &str, manual: bool) -> io::Result<()> {
     edit_registry(working_dir, |entries| {
         entries.retain(|e| e.project != project && e.file != file);
@@ -129,14 +130,120 @@ fn tracked(working_dir: &Path) -> Vec<Entry> {
 
 /// The jar waiting to replace `project`, if any.
 pub fn staged(working_dir: &Path, project: &str) -> Option<String> {
-    let jar = jars(&working_dir.join(STAGED).join(project)).into_iter().next()?;
+    let jar = jars(&working_dir.join(STAGED).join(folder(project)?)).into_iter().next()?;
     Some(jar.file_name()?.to_string_lossy().into_owned())
 }
 
 pub fn discard_staged(working_dir: &Path, project: &str) {
-    if valid_project(project) {
-        let _ = fs::remove_dir_all(working_dir.join(STAGED).join(project));
+    if let Some(folder) = folder(project) {
+        let _ = fs::remove_dir_all(working_dir.join(STAGED).join(folder));
     }
+}
+
+/// The folder a project's new jar waits in. `+` can't appear in a name on
+/// either site, so `owner+repo` never clashes with a Modrinth project.
+fn folder(project: &str) -> Option<String> {
+    (valid_project(project) || is_github(project)).then(|| project.replace('/', "+"))
+}
+
+/// Is this an `owner/repo` on GitHub rather than a Modrinth project?
+pub fn is_github(project: &str) -> bool {
+    let valid = |s: &str| {
+        !s.is_empty()
+            && !s.ends_with('.')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    project.split_once('/').is_some_and(|(owner, repo)| valid(owner) && valid(repo))
+}
+
+/// `owner/repo` from the address of any page in a GitHub repository.
+pub fn github_repo(address: &str) -> Option<String> {
+    let address = address.trim();
+    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let (host, path) = rest.split_once('/')?;
+    if !matches!(host.to_ascii_lowercase().as_str(), "github.com" | "www.github.com") {
+        return None;
+    }
+    let mut parts = path.split(['/', '?', '#']);
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    let project = format!("{owner}/{}", repo.strip_suffix(".git").unwrap_or(repo));
+    is_github(&project).then_some(project)
+}
+
+fn github_get(project: &str, path: &str) -> io::Result<Json> {
+    modrinth::get_json("api.github.com", &format!("/repos/{project}/releases{path}"), &[])
+}
+
+/// A release's plugin jars as (file name, address), without the source and
+/// documentation jars that build tools make alongside.
+fn release_jars(release: &Json) -> Vec<(String, String)> {
+    let text = |asset: &Json, key: &str| Some(asset.get(key)?.as_str()?.to_string());
+    release
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|a| Some((text(a, "name")?, text(a, "browser_download_url")?)))
+        .filter(|(name, _)| {
+            let name = name.to_ascii_lowercase();
+            name.ends_with(".jar")
+                && !name.ends_with("-sources.jar")
+                && !name.ends_with("-javadoc.jar")
+        })
+        .collect()
+}
+
+fn published(release: &Json) -> &str {
+    release.get("published_at").and_then(|p| p.as_str()).unwrap_or("")
+}
+
+/// The jar in the release GitHub marks as latest, and when it came out.
+fn github_newest(project: &str) -> io::Result<(modrinth::VersionInfo, String)> {
+    let fail = |text: String| io::Error::new(io::ErrorKind::Other, text);
+    let release = github_get(project, "/latest").map_err(|e| {
+        if e.to_string().starts_with("HTTP 404") {
+            fail(format!("{project} has no public release on GitHub"))
+        } else {
+            e
+        }
+    })?;
+    let tag = release.get("tag_name").and_then(|t| t.as_str()).unwrap_or("").to_string();
+    let found = release_jars(&release);
+    let [(file_name, file_url)] = found.as_slice() else {
+        return Err(fail(format!(
+            "release {tag} of {project} needs exactly one plugin jar, but has {}",
+            found.len()
+        )));
+    };
+    let version = modrinth::VersionInfo {
+        version_id: tag.clone(),
+        version_number: tag,
+        game_versions: Vec::new(),
+        loaders: Vec::new(),
+        file_url: file_url.clone(),
+        file_name: file_name.clone(),
+        dependencies: Vec::new(),
+    };
+    Ok((version, published(&release).to_string()))
+}
+
+pub fn github_latest(project: &str) -> io::Result<modrinth::VersionInfo> {
+    github_newest(project).map(|(version, _)| version)
+}
+
+/// When the newest release holding `file` came out, if any does.
+fn release_date(releases: &Json, file: &str) -> Option<String> {
+    releases
+        .as_array()?
+        .iter()
+        .filter(|r| release_jars(r).iter().any(|(name, _)| name == file))
+        .map(|r| published(r).to_string())
+        .max()
+}
+
+/// Is `file` a jar from one of the repository's releases?
+pub fn github_lists(project: &str, file: &str) -> io::Result<bool> {
+    Ok(release_date(&github_get(project, "?per_page=100")?, file).is_some())
 }
 
 /// Safe to use as a folder name.
@@ -158,15 +265,16 @@ pub fn download(
 fn fetch(working_dir: &Path, project: &str, version: &modrinth::VersionInfo) -> io::Result<String> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "bad project or file name");
     let name = Path::new(&version.file_name).file_name().ok_or_else(invalid)?;
-    if !valid_project(project) {
-        return Err(invalid());
-    }
-    let staged = working_dir.join(STAGED).join(project);
+    let staged = working_dir.join(STAGED).join(folder(project).ok_or_else(invalid)?);
     let shown = name.to_string_lossy().into_owned();
     if staged.join(name).exists() {
         return Ok(shown);
     }
-    let bytes = modrinth::download_file(&version.file_url)?;
+    let bytes = if is_github(project) {
+        modrinth::download_url(&version.file_url, modrinth::MAX_DOWNLOAD_BYTES)?
+    } else {
+        modrinth::download_file(&version.file_url)?
+    };
     fs::create_dir_all(&staged)?;
     for stale in jars(&staged) {
         fs::remove_file(stale)?;
@@ -193,7 +301,31 @@ pub fn check(working_dir: &Path, server: &Server) {
     }
 }
 
+/// GitHub doesn't say which servers a jar suits, so the latest is taken.
+fn stage_github(working_dir: &Path, project: &str, current: &str) -> io::Result<()> {
+    let (best, released) = github_newest(project)?;
+    if best.file_name == current {
+        println!("[mc-daemon] {current}: newest on GitHub already.");
+        return Ok(());
+    }
+    // As with Modrinth: only move forward, from a file that was released.
+    let Some(have) = release_date(&github_get(project, "?per_page=100")?, current) else {
+        println!("[mc-daemon] {current}: not in any release of {project}, leaving it.");
+        return Ok(());
+    };
+    if released <= have {
+        println!("[mc-daemon] {current}: no newer release on GitHub.");
+        return Ok(());
+    }
+    let name = fetch(working_dir, project, &best)?;
+    println!("[mc-daemon] update ready: {name} (applies at the next restart)");
+    Ok(())
+}
+
 fn stage(working_dir: &Path, server: &Server, project: &str, current: &str) -> io::Result<()> {
+    if is_github(project) {
+        return stage_github(working_dir, project, current);
+    }
     if !valid_project(project) {
         return Ok(());
     }
@@ -306,16 +438,16 @@ pub fn apply(working_dir: &Path) {
     let plugins = working_dir.join("plugins");
     let old = working_dir.join(OLD);
     let entries = tracked(working_dir);
-    for folder in fs::read_dir(working_dir.join(STAGED)).into_iter().flatten().flatten() {
-        let project = folder.file_name().to_string_lossy().into_owned();
-        let Some(new) = jars(&folder.path()).into_iter().next() else {
+    for waiting in fs::read_dir(working_dir.join(STAGED)).into_iter().flatten().flatten() {
+        let name = waiting.file_name().to_string_lossy().into_owned();
+        let Some(new) = jars(&waiting.path()).into_iter().next() else {
             continue;
         };
-        let Some(name) = new.file_name().and_then(|n| n.to_str()) else {
+        let Some(jar) = new.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         // Removed since it was staged: don't bring it back.
-        let Some(entry) = entries.iter().find(|e| e.project == project) else {
+        let Some(entry) = entries.iter().find(|e| folder(&e.project).as_ref() == Some(&name)) else {
             let _ = fs::remove_file(&new);
             continue;
         };
@@ -323,15 +455,76 @@ pub fn apply(working_dir: &Path) {
         let result = (|| {
             fs::create_dir_all(&old)?;
             fs::rename(plugins.join(current), old.join(current))?;
-            if let Err(e) = fs::rename(&new, plugins.join(name)) {
+            if let Err(e) = fs::rename(&new, plugins.join(jar)) {
                 let _ = fs::rename(old.join(current), plugins.join(current));
                 return Err(e);
             }
-            record(working_dir, &project, name, entry.manual)
+            record(working_dir, &entry.project, jar, entry.manual)
         })();
         match result {
-            Ok(()) => println!("[mc-daemon] updated {current} to {name}"),
+            Ok(()) => println!("[mc-daemon] updated {current} to {jar}"),
             Err(e) => eprintln!("[mc-daemon] couldn't update {current}: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn github_addresses() {
+        for address in [
+            "https://github.com/WolfJTA/mcdaemonjar",
+            "https://github.com/WolfJTA/mcdaemonjar/releases/tag/V1.0.0",
+            " github.com/WolfJTA/mcdaemonjar.git ",
+            "https://www.GitHub.com/WolfJTA/mcdaemonjar?tab=readme#top",
+        ] {
+            assert_eq!(github_repo(address).as_deref(), Some("WolfJTA/mcdaemonjar"), "{address}");
+        }
+        for address in ["luckperms", "https://modrinth.com/plugin/chunky", "https://github.com/a", "github.com/a/.."] {
+            assert_eq!(github_repo(address), None, "{address}");
+        }
+        assert_eq!(folder("a/b").as_deref(), Some("a+b"));
+        assert_eq!(folder("chunky").as_deref(), Some("chunky"));
+        assert_eq!(folder("../x"), None);
+    }
+
+    #[test]
+    fn github_release_files() {
+        let releases = modrinth::parse_json(
+            r#"[{"published_at":"2027-01-02T00:00:00Z","assets":[
+                  {"name":"p-1.1.jar","browser_download_url":"https://x/1"},
+                  {"name":"p-1.1-sources.jar","browser_download_url":"https://x/2"},
+                  {"name":"notes.txt","browser_download_url":"https://x/3"}]},
+                {"published_at":"2027-01-01T00:00:00Z","assets":[
+                  {"name":"p-1.0.jar","browser_download_url":"https://x/4"}]}]"#,
+        )
+        .unwrap();
+        let newest = &releases.as_array().unwrap()[0];
+        assert_eq!(release_jars(newest), [("p-1.1.jar".to_string(), "https://x/1".to_string())]);
+        assert!(release_date(&releases, "p-1.1.jar") > release_date(&releases, "p-1.0.jar"));
+        assert_eq!(release_date(&releases, "home-made.jar"), None);
+    }
+
+    #[test]
+    fn staged_github_jar_replaces_the_linked_one() {
+        let dir = std::env::temp_dir().join(format!("mcd-updates-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let waiting = dir.join(STAGED).join("a+b");
+        fs::create_dir_all(dir.join("plugins")).unwrap();
+        fs::create_dir_all(&waiting).unwrap();
+        fs::write(dir.join("plugins/p-1.0.jar"), "old").unwrap();
+        fs::write(waiting.join("p-1.1.jar"), "new").unwrap();
+        record(&dir, "a/b", "p-1.0.jar", true).unwrap();
+        assert_eq!(staged(&dir, "a/b").as_deref(), Some("p-1.1.jar"));
+
+        apply(&dir);
+        assert_eq!(fs::read_to_string(dir.join("plugins/p-1.1.jar")).unwrap(), "new");
+        assert!(!dir.join("plugins/p-1.0.jar").exists());
+        assert!(dir.join(OLD).join("p-1.0.jar").exists());
+        let entry = &registry(&dir)[0];
+        assert_eq!((entry.project.as_str(), entry.file.as_str(), entry.manual), ("a/b", "p-1.1.jar", true));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
